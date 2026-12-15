@@ -773,6 +773,16 @@ jobs:
           grep -qi "CN=Android, OU=Android, O=Android" /tmp/sig.txt \
             || { echo "::error::apk is not signed with the AOSP testkey"; exit 1; }
 
+      - name: Verify DDO3 identity and name the APK
+        working-directory: app/build/outputs/apk/release
+        run: |
+          set -euo pipefail
+          tools=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -type d | sort -V | tail -1)
+          "$tools/aapt" dump badging app-release.apk > "$RUNNER_TEMP/ddo3-badging.txt"
+          grep -F "package: name='com.nolove3000.ddo3'" "$RUNNER_TEMP/ddo3-badging.txt"
+          grep -Fx "application-label:'DDO3'" "$RUNNER_TEMP/ddo3-badging.txt"
+          mv app-release.apk DDO3.apk
+
       - uses: actions/upload-artifact@v4
         id: apk-upload
         with:
@@ -791,10 +801,10 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "### [Download DroidDeck test APK]($APK_URL)"
+            echo "### [Download DDO3 APK]($APK_URL)"
             echo "Commit: $GITHUB_SHA"
             echo
-            echo 'Signed with the public AOSP test key. This cannot update an official release.'
+            echo 'Signed with the public AOSP test key. Installs separately from the official DroidDeck app.'
             echo
             echo 'SHA-256 of the extracted APK:'
             echo '```'
