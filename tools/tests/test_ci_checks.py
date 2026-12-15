@@ -277,6 +277,27 @@ class CiChecksTest(unittest.TestCase):
                 'Suites: noble noble-updates noble-security',
             ])
 
+    def test_fork_build_links_the_verified_apk_without_upstream_publishers(self):
+        jobs = yaml.safe_load((ROOT / '.github/workflows/build.yml').read_text())['jobs']
+        for publisher in ('sign', 'packs'):
+            self.assertIn("github.repository == 'Droid-Deck/DroidDeck'", jobs[publisher]['if'])
+        steps = jobs['build']['steps']
+        upload = next(step for step in steps if step.get('id') == 'apk-upload')
+        summary = next(step for step in steps if 'APK_URL' in step.get('env', {}))
+        self.assertLess(steps.index(upload), steps.index(summary))
+        self.assertEqual(summary['if'], 'github.event.repository.fork')
+        self.assertEqual(summary['env']['APK_URL'], '${{ steps.apk-upload.outputs.artifact-url }}')
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, 'summary')
+            Path(directory, 'app-release.apk').write_bytes(b'test')
+            environment = dict(os.environ, APK_URL='https://example.org/apk', GITHUB_SHA='abc123',
+                               GITHUB_STEP_SUMMARY=str(output))
+            subprocess.run(['bash', '-c', summary['run']], cwd=directory, check=True, env=environment)
+            report = output.read_text()
+            self.assertIn(environment['APK_URL'], report)
+            self.assertIn(environment['GITHUB_SHA'], report)
+            self.assertIn('9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08  app-release.apk', report)
+
     def test_required_status_rejects_failed_cancelled_or_skipped_test_jobs(self):
         jobs = yaml.safe_load((ROOT / '.github/workflows/build.yml').read_text())['jobs']
         gate = jobs['checks']
