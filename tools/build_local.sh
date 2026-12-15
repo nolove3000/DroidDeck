@@ -222,7 +222,7 @@ else
             aarch64-linux-gnu-strip --strip-unneeded "$d/usr/local/lib/droiddeck-xclipse/libVkLayer_droiddeck_xclipse.so"
             install -m644 tools/linuxfs/xclipse-layer/VkLayer_droiddeck_xclipse.json "$d/usr/local/lib/droiddeck-xclipse/"
             mkdir -p "$d/usr/local/bin"
-            external/MaliBridge/scripts/build-client-linux.sh "$d" aarch64-linux-gnu-gcc
+            bash tools/components/recipes/vkbridge.sh
             aarch64-linux-gnu-gcc -O2 -Wall -o "$d/usr/local/bin/droiddeck-glprobe" tools/venus/glprobe.c -ldl
             aarch64-linux-gnu-strip --strip-unneeded "$d/usr/local/bin/droiddeck-glprobe"
             bash tools/linuxfs/lse-emu/build.sh "$d"

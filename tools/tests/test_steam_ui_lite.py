@@ -184,11 +184,11 @@ class HelperTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             return LIVE["Helper"]("/steam", 1)
 
-    def assert_idle(self, helper, software=None):
+    def assert_idle(self, helper, rendering=None):
         """Neither feature starts; returns the scripts run in the shared context (twice, six seconds apart)."""
         helper.page = mock.Mock(evaluate=mock.Mock(return_value="resumed"))
         with mock.patch.dict(helper.sync_ui_lite.__globals__, {"http_get": mock.Mock(side_effect=AssertionError),
-                                                               "software_ui": mock.Mock(return_value=software), "say": mock.Mock()}):
+                                                               "ui_rendering": mock.Mock(return_value=rendering), "say": mock.Mock()}):
             for _ in range(2):
                 helper.sync_ui_lite()
                 helper.sync_download_pause()
@@ -196,7 +196,7 @@ class HelperTest(unittest.TestCase):
         return [c.args[0] for c in helper.page.evaluate.call_args_list]
 
     def test_off_when_the_user_turns_them_off(self):
-        ran = self.assert_idle(self.helper(DD_STEAM_UI_LITE="0", DD_STEAM_DOWNLOAD_PAUSE="0"), software=True)
+        ran = self.assert_idle(self.helper(DD_STEAM_UI_LITE="0", DD_STEAM_DOWNLOAD_PAUSE="0"), rendering="bridge-vulkan")
         self.assertEqual(ran, [LIVE["DOWNLOAD_PAUSE_UNDO_JS"]], "a pause an earlier session left is undone, once")
 
     def test_the_leftover_check_waits_for_the_downloads_api(self):
@@ -210,18 +210,25 @@ class HelperTest(unittest.TestCase):
         self.assertTrue(helper.download_pause_undone)
 
     def test_auto_stays_off_on_the_gpu_and_until_the_web_helper_runs(self):
-        self.assertEqual(self.assert_idle(self.helper(), software=False), [LIVE["DOWNLOAD_PAUSE_UNDO_JS"]])
-        self.assertEqual(self.assert_idle(self.helper(), software=None), [], "nothing before Auto is decided")
+        self.assertEqual(self.assert_idle(self.helper(), rendering="gpu"), [LIVE["DOWNLOAD_PAUSE_UNDO_JS"]])
+        self.assertEqual(self.assert_idle(self.helper()), [], "nothing before Auto is decided")
 
     def test_auto_turns_both_on_for_a_software_web_helper(self):
         helper = self.helper()
-        with mock.patch.dict(helper.wants.__globals__, {"software_ui": mock.Mock(return_value=True), "say": mock.Mock()}):
-            self.assertTrue(helper.wants(helper.ui_lite))
+        with mock.patch.dict(helper.wants.__globals__, {"ui_rendering": mock.Mock(return_value="software"), "say": mock.Mock()}):
+            self.assertTrue(helper.wants(helper.ui_lite, lite=True))
             self.assertTrue(helper.wants(helper.download_pause))
         self.assertTrue(helper.wants("auto"), "the answer is kept once the web helper has run")
 
+    def test_bridge_angle_vulkan_uses_the_lighter_ui_without_pausing_downloads(self):
+        helper = self.helper(DD_VKBRIDGE="1")
+        with mock.patch.dict(helper.wants.__globals__,
+                             {"ui_rendering": mock.Mock(return_value="bridge-vulkan"), "say": mock.Mock()}):
+            self.assertTrue(helper.wants(helper.ui_lite, lite=True))
+            self.assertFalse(helper.wants(helper.download_pause))
+
     def test_every_steam_ui_window_gets_the_lighter_ui(self):
-        helper = self.helper(DD_STEAM_UI_LITE="1")
+        helper = self.helper(DD_VKBRIDGE="1")
         targets = [Target("shared", "https://steamloopback.host/routes/library/home").data,
                    Target("bpm", "about:blank?createflags=6292738&minwidth=853").data,
                    Target("qam", "about:blank?browserviewpopup=1&requestid=2").data,
@@ -233,7 +240,8 @@ class HelperTest(unittest.TestCase):
             pages[path] = mock.Mock(evaluate=mock.Mock(return_value="installed"))
             return pages[path]
 
-        with mock.patch.dict(helper.sync_ui_lite.__globals__, {"http_get": mock.Mock(return_value=targets), "Page": page, "say": mock.Mock()}):
+        with mock.patch.dict(helper.sync_ui_lite.__globals__, {"http_get": mock.Mock(return_value=targets), "Page": page,
+                                                               "ui_rendering": mock.Mock(return_value="bridge-vulkan"), "say": mock.Mock()}):
             helper.sync_ui_lite()
         self.assertEqual(sorted(pages), ["/devtools/page/bpm", "/devtools/page/qam", "/devtools/page/shared"])
         for p in pages.values():
@@ -261,28 +269,38 @@ class HelperTest(unittest.TestCase):
         self.assertIn(mock.call("download pause: resumed"), said.call_args_list)
 
 
-class SoftwareUiTest(unittest.TestCase):
-    def proc(self, *processes):
+class UiRenderingTest(unittest.TestCase):
+    def proc(self, *processes, bridge=False):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
         os.makedirs(os.path.join(root, "self"))
         for pid, args in enumerate(processes, 100):
             os.makedirs(os.path.join(root, str(pid)))
             Path(root, str(pid), "cmdline").write_bytes(b"\0".join(a.encode() for a in args) + b"\0")
-        return LIVE["software_ui"](root)
+        return LIVE["ui_rendering"](bridge, root)
 
     HELPER = "/root/.local/share/Steam/steamrtarm64/steamwebhelper"
 
     def test_the_browser_process_decides(self):
-        self.assertTrue(self.proc([self.HELPER, "--disable-gpu-compositing", "--disable-gpu"],
-                                  [self.HELPER, "--type=renderer"]))
-        self.assertFalse(self.proc([self.HELPER, "--disable-gpu-compositing", "--use-angle=vulkan"]))
+        self.assertEqual(self.proc([self.HELPER, "--disable-gpu-compositing", "--disable-gpu"],
+                                   [self.HELPER, "--type=renderer"]), "software")
+        self.assertEqual(self.proc([self.HELPER, "--disable-gpu-compositing", "--use-angle=vulkan"]), "gpu")
 
     def test_children_and_other_programs_do_not_count(self):
         self.assertIsNone(self.proc([self.HELPER, "--type=gpu-process", "--disable-gpu"], ["/usr/bin/python3", "steamwebhelper"]))
 
     def test_the_x86_64_helper_runs_under_fex(self):
-        self.assertTrue(self.proc(["/usr/bin/FEXInterpreter", "/root/.droiddeck-x64/steamwebhelper", "--disable-gpu"]))
+        self.assertEqual(self.proc(["/usr/bin/FEXInterpreter", "/root/.droiddeck-x64/steamwebhelper", "--disable-gpu"]), "software")
+
+    def test_bridge_angle_vulkan_without_native_vulkan_is_the_slow_layout(self):
+        args = [self.HELPER, "--disable-gpu-early-init", "--use-angle=vulkan", "--use-gl=angle"]
+        self.assertEqual(self.proc(args, bridge=True), "bridge-vulkan")
+        self.assertEqual(self.proc(args), "gpu")
+        self.assertEqual(self.proc([*args, "--use-angle=gl"], bridge=True), "gpu")
+        self.assertEqual(self.proc([*args, "--enable-features=Vulkan,VulkanFromANGLE"], bridge=True), "gpu")
+        self.assertEqual(self.proc([*args, "--use-vulkan=native"], bridge=True), "gpu")
+        self.assertEqual(self.proc([*args, "--enable-features=Vulkan<Trial"], bridge=True), "gpu")
+        self.assertEqual(self.proc([*args, "--enable-features=SomeVulkanFlag"], bridge=True), "bridge-vulkan")
 
 
 if __name__ == "__main__":

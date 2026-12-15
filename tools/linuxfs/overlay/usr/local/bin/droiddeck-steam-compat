@@ -507,9 +507,8 @@ DOWNLOAD_PAUSE_UNDO_JS = r"""
 STEAM_UI_PAGES = ("https://steamloopback.host/", "about:blank?")
 
 
-def software_ui(proc="/proc"):
-    """Whether the web helper's browser process runs with --disable-gpu; None until it runs. The session and the
-    x86-64 client each pick software drawing in their own way, so the running process is what counts."""
+def ui_rendering(bridge, proc="/proc"):
+    """Read the actual browser arguments; the arm64 and x86-64 launchers make their own choices."""
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
@@ -523,7 +522,19 @@ def software_ui(proc="/proc"):
         # argv[0], or argv[1] under FEX for the x86-64 client's helper
         if not any(a.startswith(b"/") and a.endswith(b"/steamwebhelper") for a in args[:2]) or any(a.startswith(b"--type=") for a in args):
             continue
-        return b"--disable-gpu" in args
+        if b"--disable-gpu" in args:
+            return "software"
+        if bridge:
+            angle = next((arg for arg in reversed(args) if arg.startswith(b"--use-angle=")), None)
+            features = {feature.split(b"<", 1)[0].split(b":", 1)[0]
+                        for arg in args if arg.startswith(b"--enable-features=")
+                        for feature in arg.split(b"=", 1)[1].split(b",")}
+            native_vulkan = b"Vulkan" in features or any(
+                arg == b"--use-vulkan" or arg.startswith(b"--use-vulkan=") for arg in args)
+            # On the bridge this layout can raster on the GPU but falls back to CPU composition.
+            if angle == b"--use-angle=vulkan" and not native_vulkan:
+                return "bridge-vulkan"
+        return "gpu"
     return None
 WINDOW_BINDING = "droiddeckWindowAction"
 WINDOW_TARGET = "createflags=18"
@@ -1141,7 +1152,8 @@ class Helper:
         self.lite_pages = {}
         self.lite_retry = 0
         self.download_pause = os.environ.get("DD_STEAM_DOWNLOAD_PAUSE", "auto")
-        self.software_ui = None
+        self.bridge = os.environ.get("DD_VKBRIDGE") == "1"
+        self.ui_rendering = None
         self.download_pause_undone = False
         self.download_pause_state = None
         self.download_pause_next = 0
@@ -1203,21 +1215,20 @@ class Helper:
             except (Closed, OSError, ValueError):
                 del self.windows[ident]
 
-    def wants(self, setting):
-        """An explicit 1 or 0, or automatic: on once the web helper turns out to draw without the GPU."""
+    def wants(self, setting, lite=False):
         if setting in ("0", "1"):
             return setting == "1"
-        if self.software_ui is None:
-            self.software_ui = software_ui()
-            if self.software_ui is not None:
-                say("Steam's web helper draws %s" % ("in software" if self.software_ui else "on the GPU"))
-        return bool(self.software_ui)
+        if self.ui_rendering is None:
+            self.ui_rendering = ui_rendering(self.bridge)
+            if self.ui_rendering is not None:
+                say("Steam web helper rendering: %s" % self.ui_rendering)
+        return self.ui_rendering == "software" or (lite and self.ui_rendering == "bridge-vulkan")
 
     def sync_ui_lite(self):
         if time.monotonic() < self.lite_retry:
             return
         self.lite_retry = time.monotonic() + 2
-        if not self.wants(self.ui_lite):
+        if not self.wants(self.ui_lite, lite=True):
             return
         try:
             targets = http_get(self.port, "/json/list")
@@ -1249,7 +1260,7 @@ class Helper:
         self.download_pause_next = time.monotonic() + 6
         if not self.wants(self.download_pause):
             # Off (or Auto on the GPU): still undo a pause an earlier session left behind, once.
-            decided = self.download_pause == "0" or self.software_ui is not None
+            decided = self.download_pause == "0" or self.ui_rendering is not None
             if decided and not self.download_pause_undone:
                 try:
                     undo = self.page.evaluate(DOWNLOAD_PAUSE_UNDO_JS)

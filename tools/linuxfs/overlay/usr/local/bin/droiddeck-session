@@ -340,13 +340,18 @@ if [ -n "${DD_VK_DRIVER:-}" ]; then
   fi
   unset dd_icd_lib
 fi
-# The Mali architecture of the phone's GPU (14 for a Mali-G1, 9 for a G77/G78), read from the bridge self-test's
-# adapter line ("real ... vendor=0x13b5 device=0xe8800010": the first hex digit of a Mali's device id). Prints
-# nothing for any other GPU or when the line is missing.
+# The real Arm device id starts with the Mali architecture. Older bridge builds can report only
+# the self-test's physical device name; recognize the XRing O3 GPU there too.
 dd_vkbridge_mali_arch() {
-  local digit
-  digit=$(sed -n 's/.*| real name="[^"]*" vendor=0x13b5 device=0x\([0-9a-fA-F]\)[0-9a-fA-F]\{7\}.*/\1/p' | head -n1)
-  if [ -n "$digit" ]; then echo $((16#$digit)); fi
+  local smoke digit
+  smoke=$(cat)
+  digit=$(sed -n 's/.*| real name="[^"]*" vendor=0x13b5 device=0x\([0-9a-fA-F]\)[0-9a-fA-F]\{7\}\([[:space:]].*\)\?$/\1/p' <<<"$smoke" | head -n1)
+  if [ -n "$digit" ]; then
+    echo $((16#$digit))
+  elif [[ "$smoke" != *'| real name="'* ]] &&
+       grep -Eq '^PASS physical device: Mali-G2-Ultra-NX([[:space:],]|$)' <<<"$smoke"; then
+    echo 15
+  fi
 }
 dd_webhelper_layout() {
   local layout

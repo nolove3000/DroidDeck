@@ -1,0 +1,105 @@
+--- a/server/server_memory.c
++++ b/server/server_memory.c
+@@ -2708,30 +2708,37 @@
+         vkb_srv_bad_message(c);
+         return;
+     }
+-    VkResult r = VK_SUCCESS;
+-    for (uint32_t i = 0; i < n && r == VK_SUCCESS; i++) {
+-        vkb_srv_mem *m = vkb_mem_find(t, ranges[i].memory, 0);
+-        if (m) r = ensure_server_map(t, m);
++    /* Only the dma-buf maintenance is allocation-wide. Keep every original range
++     * for the Vulkan driver, including non-adjacent subranges of the same buffer. */
++    vkb_srv_mem *local[16], **sync = local;
++    if (n > 16) {
++        sync = vkb_dec_alloc(&c->d, n * sizeof(*sync));
++        if (!sync) {
++            vkb_enc_u32(&c->r, (uint32_t)VK_ERROR_OUT_OF_HOST_MEMORY);
++            return;
++        }
+     }
+-    /* Cached readback: the client's writes cleaned to memory before the driver's flush. The
+-     * allocation as a whole (a dma-buf sync has no range). Several ranges of one allocation in a
+-     * row are synced once. */
+-    VkDeviceMemory last = VK_NULL_HANDLE;
+-    for (uint32_t i = 0; flush && r == VK_SUCCESS && i < n; i++) {
+-        vkb_srv_mem *m = ranges[i].memory != last ? vkb_mem_find(t, ranges[i].memory, 0) : NULL;
+-        last = ranges[i].memory;
+-        if (m && m->sync_fd1 && dmabuf_sync(m, 1) < 0) r = VK_ERROR_MEMORY_MAP_FAILED;
++    uint32_t count = 0;
++    VkDeviceMemory seen[16] = {0};
++    VkResult r = VK_SUCCESS;
++    for (uint32_t i = 0; i < n; i++) {
++        VkDeviceMemory handle = ranges[i].memory;
++        unsigned slot = mem_hash(handle) & 15;
++        if (handle && seen[slot] == handle) continue;
++        seen[slot] = handle;
++        vkb_srv_mem *m = vkb_mem_find(t, handle, 0);
++        if (!m) continue;
++        r = ensure_server_map(t, m);
++        if (r != VK_SUCCESS) break;
++        if (m->sync_fd1) sync[count++] = m;
+     }
++    for (uint32_t i = 0; flush && r == VK_SUCCESS && i < count; i++)
++        if (dmabuf_sync(sync[i], 1) < 0) r = VK_ERROR_MEMORY_MAP_FAILED;
+     if (r == VK_SUCCESS && n) {
+         r = flush ? c->dt->vkFlushMappedMemoryRanges(dev, n, ranges) : c->dt->vkInvalidateMappedMemoryRanges(dev, n, ranges);
+     }
+-    /* ... and the client's stale lines dropped after the driver's invalidate. */
+-    last = VK_NULL_HANDLE;
+-    for (uint32_t i = 0; !flush && r == VK_SUCCESS && i < n; i++) {
+-        vkb_srv_mem *m = ranges[i].memory != last ? vkb_mem_find(t, ranges[i].memory, 0) : NULL;
+-        last = ranges[i].memory;
+-        if (m && m->sync_fd1 && dmabuf_sync(m, 0) < 0) r = VK_ERROR_MEMORY_MAP_FAILED;
+-    }
++    for (uint32_t i = 0; !flush && r == VK_SUCCESS && i < count; i++)
++        if (dmabuf_sync(sync[i], 0) < 0) r = VK_ERROR_MEMORY_MAP_FAILED;
+     vkb_enc_u32(&c->r, (uint32_t)r);
+ }
+ 
+--- a/tests/flushelide_check.c
++++ b/tests/flushelide_check.c
+@@ -128,6 +128,16 @@
+     check(r == VK_SUCCESS && p, "map", "");
+     if (!p) return 1;
+ 
++    VkDeviceMemory second;
++    void *extra = NULL;
++    if (vkAllocateMemory(dev, &ai, NULL, &second) != VK_SUCCESS ||
++        vkMapMemory(dev, second, 0, VK_WHOLE_SIZE, 0, &extra) != VK_SUCCESS) return 1;
++    VkMappedMemoryRange split[32];
++    for (unsigned i = 0; i < 32; i++) {
++        split[i] = (VkMappedMemoryRange){VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL,
++            i % 2 ? second : mem, (i / 2) * (SIZE / 16), SIZE / 16};
++    }
++
+     VkQueue q;
+     vkGetDeviceQueue(dev, 0, 0, &q);
+     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
+@@ -151,7 +161,8 @@
+         __asm__ volatile("" : : "r"(sink));
+         for (uint32_t i = 0; i < Q; i++) p[i] = seed ^ (i * 2654435761u);
+         VkMappedMemoryRange written = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, mem, 0, (VkDeviceSize)Q * 4};
+-        if (vkFlushMappedMemoryRanges(dev, 1, &written) != VK_SUCCESS) flush_err++;
++        int multi = round % 2;
++        if (vkFlushMappedMemoryRanges(dev, multi ? 32 : 1, multi ? split : &written) != VK_SUCCESS) flush_err++;
+         VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+         vkBeginCommandBuffer(cb, &bi);
+         VkMemoryBarrier hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+@@ -167,7 +178,7 @@
+             check(0, "GPU submission", "");
+             return 1;
+         }
+-        if (vkInvalidateMappedMemoryRanges(dev, 1, &whole) != VK_SUCCESS) flush_err++;
++        if (vkInvalidateMappedMemoryRanges(dev, multi ? 32 : 1, multi ? split : &whole) != VK_SUCCESS) flush_err++;
+         int bad = 0;
+         for (uint32_t i = 0; i < Q && !bad; i++) {
+             uint32_t got = p[Q + i];
+@@ -191,6 +202,7 @@
+     snprintf(d, sizeof(d), "%d of %d calls", flush_err, 2 * ROUNDS);
+     check(flush_err == 0, "every flush and invalidate returned VK_SUCCESS", d);
+ 
++    vkFreeMemory(dev, second, NULL);
+     vkFreeMemory(dev, mem, NULL);
+     vkDestroyBuffer(dev, buf, NULL);
+     vkDestroyDevice(dev, NULL);

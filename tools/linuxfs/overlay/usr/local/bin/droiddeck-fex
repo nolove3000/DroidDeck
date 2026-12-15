@@ -685,7 +685,7 @@ def data_dir(env):
     return DATA_DIR
 
 
-def guest_environment(fex, env, keep_compat=False):
+def guest_environment(fex, env, keep_compat=False, *, x86_64=False):
     result = dict(env)
     data = data_dir(env)
     for directory in (CONFIG_DIR, data, CACHE_DIR):
@@ -700,6 +700,15 @@ def guest_environment(fex, env, keep_compat=False):
     result.setdefault("FEX_SILENTLOG", "0")
     result.setdefault("FEX_OUTPUTLOG", "stderr")
     result.pop("GLIBC_TUNABLES", None)
+    rep_movsb = result.pop("DROIDDECK_FEX_REP_MOVSB", None) == "1"
+    atomic_copy = result.get("FEX_TSOENABLED", "1") != "0" and result.get("FEX_MEMCPYSETTSOENABLED", "0") != "0"
+    explicit_tunables = result.get("FEX_ENV", "").startswith("GLIBC_TUNABLES=")
+    if x86_64 and rep_movsb and not atomic_copy and not explicit_tunables:
+        tunables = "glibc.cpu.x86_rep_movsb_threshold=4096:glibc.cpu.x86_non_temporal_threshold=268435456"
+        # NativeGuest adds rseq=0 only if GLIBC_TUNABLES is absent from exec's environment.
+        if result.get("DDNATV_ROOT"):
+            tunables = "glibc.pthread.rseq=0:" + tunables
+        result["GLIBC_TUNABLES"] = tunables
     if "aarch64" in result.get("GCONV_PATH", ""):
         result["GCONV_PATH"] = ""
     result.setdefault("GC_DISABLE_INCREMENTAL", "1")
@@ -793,8 +802,9 @@ def launch(command, env, mode, decide=None, keep_compat=False):
     fex = prepare(required_runtime(program))
     if fex is None:
         return 126
-    guest = guest_environment(fex, env, keep_compat)
-    x86_64 = elf_arch(program) != "i386"
+    arch = elf_arch(program)
+    guest = guest_environment(fex, env, keep_compat, x86_64=arch == "x86_64")
+    x86_64 = arch != "i386"
     thunks = "on" if "FEX_THUNKCONFIG" in guest else "off"
     folder = decide if decide and os.path.isdir(decide) else os.path.dirname(program)
     if thunks == "on" and x86_64 and os.path.isfile(os.path.join(PRELOADS, "x86_64", VULKAN_PIN)) \

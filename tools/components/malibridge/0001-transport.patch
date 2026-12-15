@@ -1,0 +1,271 @@
+diff --git a/client/conn.c b/client/conn.c
+index a20c87f..ae5f8a0 100644
+--- a/client/conn.c
++++ b/client/conn.c
+@@ -592,7 +592,7 @@ static int do_connect(vkb_conn *c)
+     vkb_enc_free(&e);
+     int fds[VKB_MAX_FDS], nfds = 0;
+     vkb_msg_hdr rh;
+-    if (ok) ok = vkb_recv_msg(s, &rh, &c->in, &c->incap, fds, &nfds) == 0 && rh.cmd == VKB_ST_OK && rh.size >= 12;
++    if (ok) ok = vkb_recv_reply(s, &rh, &c->in, &c->incap, fds, &nfds) == 0 && rh.cmd == VKB_ST_OK && rh.size >= 12;
+     if (ok) {
+         uint64_t sh;
+         uint32_t accepted;
+@@ -1113,13 +1113,16 @@ static int exec(vkb_call *c)
+         h.barrier = c->flags & VKB_CALL_POLL ? 0 : async_seq;
+     }
+     pthread_mutex_unlock(&aq_lock);
++    int send_with_batch = taken.len && !c->e.nfds;
+     if (taken.len) {
+-        qr = aq_write_taken(conn, &taken);
++        /* Descriptor-bearing requests keep the SCM_RIGHTS on their own write. */
++        qr = send_with_batch ? vkb_send_msg_with_prefix(conn->sock, taken.buf, taken.len, &h, c->e.buf)
++                             : aq_write_taken(conn, &taken);
+         pthread_mutex_lock(&aq_lock);
+         aq_give_back_locked(&taken);
+         pthread_mutex_unlock(&aq_lock);
+     }
+-    if (qr < 0 || vkb_send_msg(conn->sock, &h, c->e.buf, c->e.fds, c->e.nfds) < 0) {
++    if (qr < 0 || (!send_with_batch && vkb_send_msg(conn->sock, &h, c->e.buf, c->e.fds, c->e.nfds) < 0)) {
+         VKB_ERR("%s: lost the bridge server (%s)", vkb_cmd_names[c->cmd], strerror(errno));
+         conn->dead = 1;
+         release_enc(c);
+@@ -1133,7 +1136,7 @@ static int exec(vkb_call *c)
+     }
+     int fds[VKB_MAX_FDS], nfds = 0;
+     vkb_msg_hdr rh;
+-    if (vkb_recv_msg(conn->sock, &rh, &conn->in, &conn->incap, fds, &nfds) < 0) {
++    if (vkb_recv_reply(conn->sock, &rh, &conn->in, &conn->incap, fds, &nfds) < 0) {
+         VKB_ERR("%s: lost the bridge server while waiting for the reply", vkb_cmd_names[c->cmd]);
+         conn->dead = 1;
+         c->conn = NULL;
+diff --git a/common/vkb_wire.c b/common/vkb_wire.c
+index 031022e..386b2af 100644
+--- a/common/vkb_wire.c
++++ b/common/vkb_wire.c
+@@ -658,21 +658,18 @@ int vkb_gp_has_tess(const VkGraphicsPipelineCreateInfo *s)
+ 
+ /* ------------------------------------------------------------------ transport */
+ 
+-int vkb_send_msg(int sock, const vkb_msg_hdr *h, const void *payload, const int *fds, int nfds)
++static int send_msg(int sock, const void *prefix, size_t prefix_len,
++                    const vkb_msg_hdr *h, const void *payload, const int *fds, int nfds)
+ {
+-    struct iovec iov[2];
+-    iov[0].iov_base = (void *)h;
+-    iov[0].iov_len = sizeof(*h);
+-    iov[1].iov_base = (void *)payload;
+-    iov[1].iov_len = h->size;
++    struct iovec iov[] = {{(void *)prefix, prefix_len}, {(void *)h, sizeof(*h)}, {(void *)payload, h->size}};
+     union {
+         char buf[CMSG_SPACE(sizeof(int) * VKB_MAX_FDS)];
+         struct cmsghdr align;
+     } cm;
+     struct msghdr msg;
+     memset(&msg, 0, sizeof(msg));
+-    msg.msg_iov = iov;
+-    msg.msg_iovlen = h->size ? 2 : 1;
++    msg.msg_iov = prefix_len ? iov : iov + 1;
++    msg.msg_iovlen = 1 + (prefix_len != 0) + (h->size != 0);
+     if (nfds > 0) {
+         memset(&cm, 0, sizeof(cm));
+         msg.msg_control = cm.buf;
+@@ -683,7 +680,7 @@ int vkb_send_msg(int sock, const vkb_msg_hdr *h, const void *payload, const int
+         c->cmsg_len = CMSG_LEN(sizeof(int) * nfds);
+         memcpy(CMSG_DATA(c), fds, sizeof(int) * nfds);
+     }
+-    size_t total = sizeof(*h) + h->size;
++    size_t total = prefix_len + sizeof(*h) + h->size;
+     size_t sent = 0;
+     while (sent < total) {
+         ssize_t r = sendmsg(sock, &msg, MSG_NOSIGNAL);
+@@ -691,6 +688,10 @@ int vkb_send_msg(int sock, const vkb_msg_hdr *h, const void *payload, const int
+             if (errno == EINTR) continue;
+             return -1;
+         }
++        if (r == 0) {
++            errno = EPIPE;
++            return -1;
++        }
+         sent += (size_t)r;
+         if (sent >= total) break;
+         /* Partial write: advance the iovecs; fds went with the first chunk. */
+@@ -710,6 +711,17 @@ int vkb_send_msg(int sock, const vkb_msg_hdr *h, const void *payload, const int
+     return 0;
+ }
+ 
++int vkb_send_msg(int sock, const vkb_msg_hdr *h, const void *payload, const int *fds, int nfds)
++{
++    return send_msg(sock, NULL, 0, h, payload, fds, nfds);
++}
++
++int vkb_send_msg_with_prefix(int sock, const void *prefix, size_t prefix_len,
++                             const vkb_msg_hdr *h, const void *payload)
++{
++    return send_msg(sock, prefix, prefix_len, h, payload, NULL, 0);
++}
++
+ static int read_full(int sock, void *buf, size_t n)
+ {
+     size_t got = 0;
+@@ -725,17 +737,17 @@ static int read_full(int sock, void *buf, size_t n)
+     return 0;
+ }
+ 
+-int vkb_recv_msg(int sock, vkb_msg_hdr *h, uint8_t **payload, size_t *cap, int *fds, int *nfds)
++int vkb_recv_reply(int sock, vkb_msg_hdr *h, uint8_t **payload, size_t *cap, int *fds, int *nfds)
+ {
+     union {
+         char buf[CMSG_SPACE(sizeof(int) * VKB_MAX_FDS)];
+         struct cmsghdr align;
+     } cm;
+-    struct iovec iov = {h, sizeof(*h)};
++    struct iovec iov[] = {{h, sizeof(*h)}, {*payload, *cap}};
+     struct msghdr msg;
+     memset(&msg, 0, sizeof(msg));
+-    msg.msg_iov = &iov;
+-    msg.msg_iovlen = 1;
++    msg.msg_iov = iov;
++    msg.msg_iovlen = *cap ? 2 : 1;
+     msg.msg_control = cm.buf;
+     msg.msg_controllen = sizeof(cm.buf);
+     *nfds = 0;
+@@ -760,7 +772,9 @@ int vkb_recv_msg(int sock, vkb_msg_hdr *h, uint8_t **payload, size_t *cap, int *
+         VKB_ERR("transport: bad message magic 0x%08x", h->magic);
+         goto fail;
+     }
+-    if (h->size) {
++    size_t got = (size_t)r > sizeof(*h) ? (size_t)r - sizeof(*h) : 0;
++    if (got > h->size) goto fail;
++    if (got < h->size) {
+         if (h->size > *cap) {
+             size_t nc = *cap ? *cap : 65536;
+             while (nc < h->size) nc *= 2;
+@@ -769,7 +783,7 @@ int vkb_recv_msg(int sock, vkb_msg_hdr *h, uint8_t **payload, size_t *cap, int *
+             *payload = nb;
+             *cap = nc;
+         }
+-        if (read_full(sock, *payload, h->size) < 0) goto fail;
++        if (read_full(sock, *payload + got, h->size - got) < 0) goto fail;
+     }
+     return 0;
+ fail:
+diff --git a/common/vkb_wire.h b/common/vkb_wire.h
+index da2420a..61f0362 100644
+--- a/common/vkb_wire.h
++++ b/common/vkb_wire.h
+@@ -154,8 +154,10 @@ typedef struct vkb_msg_hdr {
+ #define VKB_ST_BAD_TABLE 3u
+ 
+ int vkb_send_msg(int sock, const vkb_msg_hdr *h, const void *payload, const int *fds, int nfds);
+-/* Receives one message; *payload is malloc'd (or reused when *cap suffices). Returns 0 on
+- * success, -1 on EOF/error. fds[] receives up to VKB_MAX_FDS descriptors. */
+-int vkb_recv_msg(int sock, vkb_msg_hdr *h, uint8_t **payload, size_t *cap, int *fds, int *nfds);
++/* Sends already framed, descriptor-free requests followed by another descriptor-free request. */
++int vkb_send_msg_with_prefix(int sock, const void *prefix, size_t prefix_len,
++                             const vkb_msg_hdr *h, const void *payload);
++/* One outstanding reply per connection. Reuses or grows *payload. Returns -1 on EOF/error. */
++int vkb_recv_reply(int sock, vkb_msg_hdr *h, uint8_t **payload, size_t *cap, int *fds, int *nfds);
+ 
+ #endif
+diff --git a/tests/wire_check.c b/tests/wire_check.c
+index 723a206..6b6f8ec 100644
+--- a/tests/wire_check.c
++++ b/tests/wire_check.c
+@@ -11,11 +11,14 @@
+ #define _GNU_SOURCE
+ #include "vkb_wire.h"
+ 
++#include <fcntl.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/socket.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ void vkb_log(int level, const char *fmt, ...) { (void)level; (void)fmt; }
+ int vkb_log_level(void) { return 0; }
+@@ -209,6 +212,72 @@ static void decoder(void)
+     CHECK(!d.err, "zero bytes from nothing");
+ }
+ 
++static void request_stream(void)
++{
++    int s[2];
++    int r = socketpair(AF_UNIX, SOCK_STREAM, 0, s);
++    CHECK(!r, "request socketpair");
++    if (r) return;
++    const struct {
++        vkb_msg_hdr h;
++        uint32_t entry[2];
++    } batch = {{VKB_MAGIC, sizeof(batch.entry), VKB_CMD_vkbBatch, 0, 0, VKB_F_NOREPLY, 25, 24},
++               {VKB_CMD_vkEndCommandBuffer, 0}};
++    const vkb_msg_hdr submit = {VKB_MAGIC, sizeof(uint64_t), VKB_CMD_vkQueueSubmit, 7, 0, 0, 0, 25};
++    uint64_t queue = 0x12345678u;
++    r = vkb_send_msg_with_prefix(s[0], &batch, sizeof(batch), &submit, &queue);
++    CHECK(!r, "batch and submit write");
++    shutdown(s[0], SHUT_WR);
++    uint8_t bytes[sizeof(batch) + sizeof(submit) + sizeof(queue)];
++    r = recv(s[1], bytes, sizeof(bytes), MSG_WAITALL);
++    CHECK(r == sizeof(bytes) && !memcmp(bytes, &batch, sizeof(batch)) &&
++          !memcmp(bytes + sizeof(batch), &submit, sizeof(submit)) &&
++          !memcmp(bytes + sizeof(batch) + sizeof(submit), &queue, sizeof(queue)),
++          "batch precedes submit with the original headers and barrier");
++    close(s[0]);
++    close(s[1]);
++}
++
++static void reply_stream(void)
++{
++    int s[2];
++    int r = socketpair(AF_UNIX, SOCK_STREAM, 0, s);
++    CHECK(!r, "reply socketpair");
++    if (r) return;
++    size_t cap = sizeof(uint32_t);
++    uint8_t *buf = malloc(cap);
++    CHECK(buf, "reply buffer allocation");
++    if (!buf) cap = 0;
++    int fds[VKB_MAX_FDS], nfds = 0;
++    vkb_msg_hdr h;
++    const VkResult res = VK_TIMEOUT;
++    const vkb_msg_hdr wait = {VKB_MAGIC, sizeof(res), VKB_ST_OK};
++    CHECK(vkb_send_msg(s[0], &wait, &res, NULL, 0) == 0 &&
++          vkb_recv_reply(s[1], &h, &buf, &cap, fds, &nfds) == 0 &&
++          h.cmd == VKB_ST_OK && h.size == sizeof(res) && !memcmp(buf, &res, sizeof(res)) && nfds == 0,
++          "in-buffer Vulkan wait result preserved");
++
++    const uint64_t value = 0xf123456700000009ull;
++    const vkb_msg_hdr exported = {VKB_MAGIC, sizeof(value), VKB_ST_OK, 0, 1};
++    CHECK(vkb_send_msg(s[0], &exported, &value, &s[0], 1) == 0 &&
++          vkb_recv_reply(s[1], &h, &buf, &cap, fds, &nfds) == 0 &&
++          h.nfds == 1 && h.size == sizeof(value) && !memcmp(buf, &value, sizeof(value)) &&
++          nfds == 1 && fcntl(fds[0], F_GETFD) == FD_CLOEXEC,
++          "reply grows around a partial payload and preserves its descriptor");
++    for (int i = 0; i < nfds; i++) close(fds[i]);
++
++    const vkb_msg_hdr bad_device = {VKB_MAGIC, 0, VKB_ST_BAD_TABLE};
++    CHECK(vkb_send_msg(s[0], &bad_device, NULL, NULL, 0) == 0 &&
++          vkb_recv_reply(s[1], &h, &buf, &cap, fds, &nfds) == 0 &&
++          h.cmd == VKB_ST_BAD_TABLE && h.size == 0 && nfds == 0, "header-only refusal preserved");
++
++    CHECK(send(s[0], &wait, sizeof(wait), 0) == sizeof(wait) && shutdown(s[0], SHUT_WR) == 0 &&
++          vkb_recv_reply(s[1], &h, &buf, &cap, fds, &nfds) < 0 && nfds == 0, "EOF inside reply fails");
++    free(buf);
++    close(s[0]);
++    close(s[1]);
++}
++
+ /* The cost of a field: the inline primitives against the call chain they replaced */
+ __attribute__((noinline)) static void old_u32(vkb_enc *e, uint32_t v) { vkb_enc_bytes_slow(e, &v, 4); }
+ __attribute__((noinline)) static void old_u8(vkb_enc *e, uint8_t v) { vkb_enc_bytes_slow(e, &v, 1); }
+@@ -293,6 +362,8 @@ int main(void)
+ {
+     encoder();
+     decoder();
++    request_stream();
++    reply_stream();
+     bench();
+     if (fails) {
+         printf("FAILED: %d of %d checks\n", fails, checks);

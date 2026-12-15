@@ -256,6 +256,8 @@
     "script": "tools/components/recipes/vkbridge.sh",
     "inputs": [
       "external/MaliBridge",
+      "tools/components/apply-series.sh",
+      "tools/components/malibridge",
       "tools/components/recipes/vkbridge.sh"
     ],
     "outputs": [

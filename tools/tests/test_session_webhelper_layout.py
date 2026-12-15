@@ -110,6 +110,26 @@ class WebhelperLayoutTest(unittest.TestCase):
         self.assertEqual(self.arch(adapter_line("0x5143", "0x43050a01")), "", "not a Mali")
         self.assertEqual(self.arch(adapter_line("0x13b5", "0x1234")), "", "not a full device id")
 
+    def test_xring_o3_uses_the_existing_gl_default_from_either_self_test_format(self):
+        for smoke in (
+            'vkbridge info [droiddeck-vkbri 19249]: adapter: shown name="Mali-G2-Ultra-NX MC16" '
+            'vendor=0x13b5 device=0xf0f08001 type=1 api=1.4.341 driver=0x0e000000 '
+            'heaps=0:15105M:local,1:1432M:local heap_cap=0M budget_ext=no | '
+            'real name="Mali-G2-Ultra-NX MC16" vendor=0x13b5 device=0xf0f08001 | spoof=off',
+            "PASS instance\nPASS physical device: Mali-G2-Ultra-NX MC16, Vulkan 1.4.341\n",
+        ):
+            arch = self.arch(smoke)
+            self.assertEqual(arch, "15")
+            self.assertEqual(self.bridge_layout(DD_VKBRIDGE_MALI_ARCH=arch), BASE + " --use-gl=angle --use-angle=gl")
+            self.assertEqual(self.bridge_layout(DD_VKBRIDGE_MALI_ARCH=arch, DD_VKBRIDGE_CEF_ANGLE="vulkan"),
+                             BASE + " --use-gl=angle --use-angle=vulkan")
+
+    def test_the_reported_xring_o3_name_cannot_override_a_real_adapter(self):
+        o3 = "PASS physical device: Mali-G2-Ultra-NX MC16, Vulkan 1.4.341\n"
+        self.assertEqual(self.arch(adapter_line("0x13b5", "0x92020010") + "\n" + o3), "9")
+        self.assertEqual(self.arch(adapter_line("0x5143", "0x43050a01") + "\n" + o3), "")
+        self.assertEqual(self.arch("PASS physical device: Mali-G2-Ultra-NX-preview"), "")
+
     def test_the_session_exports_the_architecture_after_the_self_test(self):
         text = SESSION.read_text()
         smoke = text.index("dd_vkb_smoke=$(timeout 60 /usr/local/bin/droiddeck-vkbridge-smoke 2>&1)")

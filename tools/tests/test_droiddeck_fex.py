@@ -1258,6 +1258,49 @@ class LaunchTest(FexTestCase):
         guest = FEX["guest_environment"]({"portable": True}, {"GLIBC_TUNABLES": "glibc.pthread.rseq=0"})
         self.assertNotIn("GLIBC_TUNABLES", guest)
 
+    def test_rep_movsb_tuning_preserves_native_guest_rseq_setting(self):
+        fex = {"portable": True}
+        env = {"DROIDDECK_FEX_REP_MOVSB": "1", "DDNATV_ROOT": str(self.tmp),
+               "GLIBC_TUNABLES": "glibc.cpu.hwcaps=-lse",
+               "FEX_ENV": "OTHER_TUNING=1"}
+        copy_tunables = "glibc.cpu.x86_rep_movsb_threshold=4096:glibc.cpu.x86_non_temporal_threshold=268435456"
+        guest = FEX["guest_environment"](fex, env, x86_64=True)
+        self.assertEqual(guest["GLIBC_TUNABLES"], "glibc.pthread.rseq=0:" + copy_tunables)
+        self.assertEqual(guest["FEX_ENV"], "OTHER_TUNING=1")
+        self.assertNotIn("DROIDDECK_FEX_REP_MOVSB", guest)
+        self.assertEqual(FEX["guest_environment"](fex, {"DROIDDECK_FEX_REP_MOVSB": "1"}, x86_64=True)
+                         ["GLIBC_TUNABLES"], copy_tunables)
+        self.assertNotIn("GLIBC_TUNABLES", FEX["guest_environment"](
+            fex, {"DROIDDECK_FEX_REP_MOVSB": "0"}, x86_64=True))
+
+    def test_rep_movsb_tuning_preserves_an_explicit_fex_environment(self):
+        env = {"DROIDDECK_FEX_REP_MOVSB": "1", "FEX_ENV": "GLIBC_TUNABLES=glibc.cpu.hwcaps=-ERMS"}
+        guest = FEX["guest_environment"]({"portable": False}, env, x86_64=True)
+        self.assertEqual(guest["FEX_ENV"], env["FEX_ENV"])
+        self.assertNotIn("GLIBC_TUNABLES", guest)
+
+    def test_rep_movsb_tuning_keeps_atomic_copy_tso(self):
+        fex = {"portable": True}
+        env = {"DROIDDECK_FEX_REP_MOVSB": "1", "FEX_MEMCPYSETTSOENABLED": "1"}
+        guest = FEX["guest_environment"](fex, env, x86_64=True)
+        self.assertEqual(guest["FEX_MEMCPYSETTSOENABLED"], "1")
+        self.assertNotIn("GLIBC_TUNABLES", guest)
+        relaxed = FEX["guest_environment"](fex, dict(env, FEX_TSOENABLED="0"), x86_64=True)
+        self.assertEqual(relaxed["FEX_TSOENABLED"], "0")
+        self.assertIn("GLIBC_TUNABLES", relaxed)
+
+    def test_rep_movsb_tuning_only_applies_to_x86_64_launches(self):
+        env = {"DROIDDECK_FEX_REP_MOVSB": "1"}
+        fex = {"bin": "/usr/local/bin/FEX", "portable": True}
+        for label, data, expected in (("x86_64", elf(62), True), ("i386", elf(3), False),
+                                      ("script", b"#!/bin/sh\n", False)):
+            with self.subTest(label=label):
+                program = self.write(self.tmp / label, data, 0o755)
+                with mock.patch.dict(G, {"prepare": mock.Mock(return_value=fex)}), \
+                        mock.patch("os.execve", return_value=0) as run:
+                    self.quiet(FEX["launch"], [str(program)], env, "on")
+                self.assertEqual("GLIBC_TUNABLES" in run.call_args.args[2], expected)
+
     def test_host_iconv_modules_stay_on_the_host(self):
         guest = FEX["guest_environment"]({"portable": True}, {"GCONV_PATH": "/r/usr/lib/aarch64-linux-gnu/gconv"})
         self.assertEqual(guest["GCONV_PATH"], "")
