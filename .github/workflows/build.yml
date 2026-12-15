@@ -783,6 +783,25 @@ jobs:
           compression-level: 0
           overwrite: true
 
+      - name: Link the verified test APK in the fork build summary
+        if: github.event.repository.fork
+        env:
+          APK_URL: ${{ steps.apk-upload.outputs.artifact-url }}
+        working-directory: app/build/outputs/apk/release
+        run: |
+          set -euo pipefail
+          {
+            echo "### [Download DroidDeck test APK]($APK_URL)"
+            echo "Commit: $GITHUB_SHA"
+            echo
+            echo 'Signed with the public AOSP test key. This cannot update an official release.'
+            echo
+            echo 'SHA-256 of the extracted APK:'
+            echo '```'
+            sha256sum -- *.apk
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v4
         with:
           name: droiddeck-packs
